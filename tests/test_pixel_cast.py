@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import re
+import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -108,3 +112,88 @@ def test_keymap_navigation_constants():
     assert KEYMAP["recents"] == 187
     assert KEYMAP["volup"] == 24
     assert KEYMAP["voldown"] == 25
+
+
+def test_cli_help_exits_zero():
+    res = subprocess.run(
+        [sys.executable, str(ROOT_DIR / "bin" / "pixel-cast"), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == 0
+    for token in ("PixelCast", "status", "connect", "pair", "stream", "serve"):
+        assert token in res.stdout
+
+
+def test_server_runner_help_exits_zero():
+    res = subprocess.run(
+        [sys.executable, str(ROOT_DIR / "server.py"), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == 0
+    assert "--host" in res.stdout
+    assert "--port" in res.stdout
+
+
+def test_guardrail_robots_txt():
+    robots = (ROOT_DIR / "public" / "robots.txt").read_text(encoding="utf-8")
+    for agent in ("*", "Googlebot", "GPTBot", "ClaudeBot", "PerplexityBot", "Applebot"):
+        assert f"User-agent: {agent}" in robots
+    assert "Crawl-delay: 0" in robots
+    assert "Sitemap: https://" in robots
+
+
+def test_guardrail_sitemap_xml():
+    sitemap_text = (ROOT_DIR / "public" / "sitemap.xml").read_text(encoding="utf-8")
+    root = ET.fromstring(sitemap_text)
+    assert root.tag.endswith("urlset")
+    locs = [el.text for el in root.iter() if el.tag.endswith("loc") and el.text]
+    lastmods = [el.text for el in root.iter() if el.tag.endswith("lastmod") and el.text]
+    assert len(locs) >= 1
+    assert len(lastmods) >= 1
+
+
+def test_guardrail_netlify_toml():
+    netlify = (ROOT_DIR / "netlify.toml").read_text(encoding="utf-8")
+    assert 'publish = "public"' in netlify
+    assert 'X-Frame-Options = "SAMEORIGIN"' in netlify
+    assert 'X-Content-Type-Options = "nosniff"' in netlify
+    assert 'Referrer-Policy = "strict-origin-when-cross-origin"' in netlify
+    assert 'from = "/*"' in netlify
+    assert 'to = "/index.html"' in netlify
+    assert "status = 200" in netlify
+
+
+def test_guardrail_index_html_json_ld_and_support():
+    html = (ROOT_DIR / "public" / "index.html").read_text(encoding="utf-8")
+    assert 'name="viewport"' in html
+    assert 'property="og:title"' in html
+    assert 'property="og:image"' in html
+    assert 'name="twitter:card"' in html
+
+    m = re.search(r'<script\s+type="application/ld\+json">([\s\S]*?)</script>', html, re.I)
+    assert m is not None, "Missing JSON-LD script block"
+    doc = json.loads(m.group(1))
+    assert doc.get("@context") == "https://schema.org"
+    graph = doc.get("@graph")
+    assert isinstance(graph, list) and len(graph) >= 2
+
+    app_node = next((n for n in graph if n.get("@type") in ("WebApplication", "SoftwareApplication")), None)
+    faq_node = next((n for n in graph if n.get("@type") == "FAQPage"), None)
+    assert app_node is not None
+    assert "offers" in app_node
+    assert "creator" in app_node
+    assert faq_node is not None
+    assert len(faq_node.get("mainEntity", [])) >= 2
+
+    assert "https://buy.stripe.com/3cIfZg27PdKo2D64Ocfw40X" in html
+    assert "GG2eQbVh8ut1BK6j1A2tz7pSySdLpD38BgyEhGcxdXoK" in html
+
+    lower = html.lower()
+    for forbidden in ("depay", "founding lifetime", "free citizen tier", "filter: blur"):
+        assert forbidden not in lower, f"Forbidden stub found: {forbidden}"
