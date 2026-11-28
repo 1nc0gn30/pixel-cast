@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -15,9 +16,9 @@ import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -32,6 +33,45 @@ PUBLIC_DIR = BASE_DIR / "public"
 UPLOADS_DIR = BASE_DIR / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB cap on /api/upload payloads.
+_TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _hostname_allowed(hostname: str) -> bool:
+    """Loopback or Tailscale CGNAT hosts only (covers the 127.0.0.1 daemon and the :8148 mobile companion)."""
+    name = (hostname or "").strip().lower()
+    if name in ("127.0.0.1", "localhost", "::1"):
+        return True
+    try:
+        addr = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return addr.version == 4 and addr in _TAILSCALE_V4
+
+
+def _host_allowed(value: Any) -> bool:
+    """True for loopback/Tailscale Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        hostname = host[1:].split("]")[0]
+    else:
+        hostname = host.split(":")[0].strip()
+    return _hostname_allowed(hostname)
+
+
+def _origin_allowed(value: Any) -> bool:
+    """True for loopback/Tailscale http(s) origins (trusted CORS echo)."""
+    if not value:
+        return False
+    try:
+        u = urlparse(str(value))
+    except Exception:
+        return False
+    return u.scheme in ("http", "https") and _hostname_allowed(u.hostname or "")
+
+
 manager = PixelCastManager()
 
 app = FastAPI(
@@ -40,13 +80,57 @@ app = FastAPI(
     version="1.0.0",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.middleware("http")
+async def loopback_guard(request: Request, call_next):
+    """DNS-rebinding guard + trusted-origin CORS echo + security headers.
+
+    Replaces the old wildcard CORSMiddleware (allow_origins=["*"] with
+    allow_credentials=True): ACAO is now echoed only for loopback/Tailscale
+    origins. X-Frame-Options is deliberately omitted: it cannot express an
+    allowlist and SAMEORIGIN would break the first-party Studio embed on
+    :3000 — the CSP frame-ancestors allowlist below is the enforced policy.
+    """
+    if not _host_allowed(request.headers.get("host", "")):
+        return JSONResponse({"error": "Forbidden: non-loopback Host header"}, status_code=403)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin", "")
+        if origin and not _origin_allowed(origin):
+            return JSONResponse({"error": "Forbidden: untrusted Origin header"}, status_code=403)
+    if request.method == "OPTIONS":
+        origin = request.headers.get("origin", "")
+        headers = {
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Max-Age": "86400",
+        }
+        if origin and _origin_allowed(origin):
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Vary"] = "Origin"
+        return Response(status_code=204, headers=headers)
+    response = await call_next(request)
+    origin = request.headers.get("origin", "")
+    if origin and _origin_allowed(origin):
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        # script/style 'unsafe-inline' covers this page's own first-party init
+        # script + presentational attributes (audited: no eval, no remote code).
+        # Fonts allowlisted for the JetBrains Mono / Space Grotesk webfonts.
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "img-src 'self' data: blob:; "
+        "font-src 'self' data: https://fonts.gstatic.com; "
+        "connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; "
+        "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:*; "
+        "base-uri 'self'; "
+        "object-src 'none'",
+    )
+    return response
 
 
 # =============================================================================
@@ -345,9 +429,13 @@ async def get_screenshot():
 
 @app.post("/api/upload")
 async def upload_file(file: UploadFile = File(...)):
-    dest_path = UPLOADS_DIR / file.filename
+    safe_name = os.path.basename(file.filename or "upload.bin") or "upload.bin"
+    dest_path = UPLOADS_DIR / safe_name
+    chunk = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(chunk) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Upload exceeds 50 MiB cap")
     with open(dest_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+        buffer.write(chunk)
 
     # Push to phone's Download folder if connected
     connected, serial = manager.is_pixel_connected_adb()
@@ -355,7 +443,7 @@ async def upload_file(file: UploadFile = File(...)):
     if connected:
         try:
             import subprocess
-            phone_dest = f"/sdcard/Download/{file.filename}"
+            phone_dest = f"/sdcard/Download/{safe_name}"
             cmd = subprocess.run(["adb", "-s", serial, "push", str(dest_path), phone_dest], capture_output=True, timeout=10)
             pushed_to_phone = cmd.returncode == 0
         except Exception:
@@ -363,7 +451,7 @@ async def upload_file(file: UploadFile = File(...)):
 
     return {
         "success": True,
-        "filename": file.filename,
+        "filename": safe_name,
         "local_path": str(dest_path),
         "pushed_to_phone": pushed_to_phone,
     }
@@ -375,6 +463,10 @@ async def upload_file(file: UploadFile = File(...)):
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    origin = websocket.headers.get("origin", "")
+    if origin and not _origin_allowed(origin):
+        await websocket.close(code=1008)
+        return
     await ws_manager.connect(websocket)
     try:
         while True:

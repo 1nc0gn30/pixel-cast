@@ -36,4 +36,11 @@ if __name__ == "__main__":
     print(f" Mobile companion:  http://{ts_ip}:{args.port}/mobile")
     print("===========================================================")
 
-    uvicorn.run("pixel_cast.server:app", host=args.host, port=args.port, reload=args.reload)
+    uvicorn.run(
+        "pixel_cast.server:app",
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+        server_header=False,
+        headers=[("Server", "PixelCast")],
+    )

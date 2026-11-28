@@ -20,7 +20,7 @@ from pixel_cast.core import PixelCastManager, PixelDevice, StreamOptions
 from pixel_cast.server import KEYMAP, app
 
 
-client = TestClient(app)
+client = TestClient(app, base_url="http://127.0.0.1:8080")
 
 
 def test_pixel_device_dataclass():
@@ -197,3 +197,56 @@ def test_guardrail_index_html_json_ld_and_support():
     lower = html.lower()
     for forbidden in ("depay", "founding lifetime", "free citizen tier", "filter: blur"):
         assert forbidden not in lower, f"Forbidden stub found: {forbidden}"
+
+
+def _spoofed_client(host_header):
+    from fastapi.testclient import TestClient as _TC
+    from pixel_cast.server import app as _app
+    return _TC(_app, base_url="http://127.0.0.1:8080", headers={"host": host_header})
+
+
+def test_evil_host_rejected():
+    evil = _spoofed_client("evil.example.invalid")
+    assert evil.get("/health").status_code == 403
+    assert evil.post("/api/target", json={"ip": "100.64.0.10"}).status_code == 403
+
+
+def test_trusted_origin_echoed_not_wildcard():
+    res = client.options("/api/target", headers={"Origin": "http://127.0.0.1:3000"})
+    assert res.status_code in (200, 204)
+    assert res.headers.get("access-control-allow-origin") == "http://127.0.0.1:3000"
+    res = client.options("/api/target", headers={"Origin": "https://evil.example.invalid"})
+    assert "evil.example.invalid" not in res.headers.get("access-control-allow-origin", "")
+
+
+def test_evil_origin_post_rejected():
+    res = client.post("/api/target", json={"ip": "100.64.0.10"}, headers={"Origin": "https://evil.example.invalid"})
+    assert res.status_code == 403
+
+
+def test_security_headers_and_banner():
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert "strict-origin" in res.headers.get("referrer-policy", "")
+    csp = res.headers.get("content-security-policy", "")
+    assert "frame-ancestors" in csp and "http://127.0.0.1:3000" in csp
+    assert "Python" not in res.headers.get("server", "")
+
+
+def test_upload_traversal_sanitized(tmp_path):
+    res = client.post(
+        "/api/upload",
+        files={"file": ("../../evil.sh", b"#!/bin/sh\necho pwned\n", "text/x-sh")},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["filename"] == "evil.sh"
+    assert ".." not in data["local_path"]
+    assert (tmp_path is not None) and data["local_path"].startswith("/home/zoth/NullAITech/pixel-cast/uploads/")
+
+
+def test_upload_cap_enforced():
+    big = b"x" * (51 * 1024 * 1024)
+    res = client.post("/api/upload", files={"file": ("big.bin", big, "application/octet-stream")})
+    assert res.status_code == 413
