@@ -451,4 +451,69 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // =========================================================================
+  // Shareable mirror-preset links (?res=&br=&fps=&audio=&screenoff=&record=&device=)
+  // Prefill only — never launches a stream, never POSTs to the daemon.
+  // =========================================================================
+  function readPresetFromControls() {
+    return {
+      res: prefResolution.value, br: prefBitrate.value, fps: prefFps.value,
+      audio: prefAudio.checked, screenoff: prefScreenOff.checked, record: prefRecord.checked,
+      device: deviceSelectDropdown ? deviceSelectDropdown.value : ''
+    };
+  }
+  function buildPresetLink() {
+    const q = (typeof PresetShare !== 'undefined') ? PresetShare.buildPresetQuery(readPresetFromControls()) : '';
+    return window.location.origin + window.location.pathname + (q ? '?' + q : '');
+  }
+  function applyPresetFromURL() {
+    if (window.__presetConsumed || typeof PresetShare === 'undefined') return;
+    window.__presetConsumed = true;
+    const pr = PresetShare.parsePreset(window.location.search || '');
+    if (!pr) return;
+    if (pr.res) prefResolution.value = pr.res;
+    if (pr.br) prefBitrate.value = pr.br;
+    if (pr.fps) prefFps.value = pr.fps;
+    if (pr.audio !== undefined) prefAudio.checked = pr.audio;
+    if (pr.screenoff !== undefined) prefScreenOff.checked = pr.screenoff;
+    if (pr.record !== undefined) prefRecord.checked = pr.record;
+    if (pr.device && deviceSelectDropdown) {
+      const has = Array.prototype.some.call(deviceSelectDropdown.options, (o) => o.value === pr.device);
+      if (has) deviceSelectDropdown.value = pr.device;
+      currentTargetIp = pr.device;
+      if (deviceIpText) deviceIpText.innerText = pr.device;
+    }
+  }
+  function fallbackCopyPreset(link, done) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = link;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'absolute';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (e) { /* clipboard unavailable; link still built */ }
+    if (done) done();
+  }
+  const btnCopyPreset = document.getElementById('btnCopyPreset');
+  if (btnCopyPreset) {
+    btnCopyPreset.addEventListener('click', () => {
+      const link = buildPresetLink();
+      const done = () => {
+        const orig = btnCopyPreset.textContent;
+        btnCopyPreset.textContent = '✓ Preset link copied';
+        setTimeout(() => { btnCopyPreset.textContent = orig; }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(link).then(done).catch(() => fallbackCopyPreset(link, done));
+      } else {
+        fallbackCopyPreset(link, done);
+      }
+    });
+  }
+  try { applyPresetFromURL(); } catch (e) { /* controls initialize independently */ }
+
 });

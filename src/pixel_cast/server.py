@@ -77,7 +77,7 @@ manager = PixelCastManager()
 app = FastAPI(
     title="PixelCast Sovereign Bridge",
     description="Ultra-low latency Google Pixel screenshare & ADB mirroring over Tailscale mesh.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -222,7 +222,7 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "pixel-cast",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "timestamp": time.time(),
         "scrcpy_installed": shutil.which("scrcpy") is not None,
         "adb_installed": shutil.which("adb") is not None,
